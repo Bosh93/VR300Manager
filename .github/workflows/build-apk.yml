@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   scaffold-and-build:
-    name: Unpack Project & Build Debug APK
+    name: Apply Milestone Update & Build Debug APK
     runs-on: ubuntu-latest
 
     steps:
@@ -20,28 +20,35 @@ jobs:
         with:
           ref: main
 
-      - name: Unpack Milestone Scaffold (if present)
+      - name: Apply Milestone Script (if present)
         id: scaffold
         run: |
-          if [ -f "milestone0_scaffold.py" ]; then
-            echo "Found milestone0_scaffold.py — generating Android project structure..."
-            python3 milestone0_scaffold.py
+          SCRIPT_FILE=""
+          if [ -f "milestone_update.py" ]; then
+            SCRIPT_FILE="milestone_update.py"
+          elif [ -f "milestone0_scaffold.py" ]; then
+            SCRIPT_FILE="milestone0_scaffold.py"
+          fi
+
+          if [ -n "$SCRIPT_FILE" ]; then
+            echo "Found $SCRIPT_FILE — applying milestone changes..."
+            python3 "$SCRIPT_FILE"
 
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            rm -f milestone0_scaffold.py
+            rm -f "$SCRIPT_FILE"
             git add -A
 
             if ! git diff --cached --quiet; then
-              git commit -m "Auto-scaffold Milestone 0 Android project structure"
+              git commit -m "Auto-apply $SCRIPT_FILE"
               git push origin HEAD:main
-              echo "Scaffolded files committed to main."
+              echo "Updated files committed to main."
             else
-              echo "No file changes detected after scaffold."
+              echo "No file changes detected."
             fi
           else
-            echo "No scaffold file present; building existing repository files."
+            echo "No milestone script present; building existing repository files."
           fi
 
       - name: Check Android Project Readiness
@@ -51,11 +58,6 @@ jobs:
             echo "has_project=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_project=false" >> "$GITHUB_OUTPUT"
-            {
-              echo "### Waiting for File 2 (\`milestone0_scaffold.py\`)"
-              echo ""
-              echo "The build workflow is installed and ready. Now create **\`milestone0_scaffold.py\`** in the root of your \`main\` branch to generate the Android project and compile your APK."
-            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Set Up JDK 17
@@ -134,8 +136,6 @@ jobs:
             echo "- **APK File:** \`VR300Manager-debug.apk\`"
             echo "- **Size:** \`${{ steps.stage_apk.outputs.apk_size }}\`"
             echo "- **SHA-256:** \`${{ steps.stage_apk.outputs.apk_sha }}\`"
-            echo "- **Download Option 1 (Artifact):** Scroll down to **Artifacts** on this page and tap **\`VR300Manager-debug-apk\`**."
-            echo "- **Download Option 2 (Direct APK):** Open your repository **Releases** page and tap **\`VR300Manager-debug.apk\`**."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report Build Failure Diagnostics
