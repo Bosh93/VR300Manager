@@ -938,7 +938,6 @@ class ReadOnlyRouterValidator(private val client: Vr300V2SessionClient) {
             )
         }
 
-        // If requesting specific attributes returned a non-zero MIB error, retry read-only with 0 attributes (all fields)
         val finalResp = if ((response.errorCode ?: -1) != 0 && preferredAttrs.isNotEmpty()) {
             client.executeAct(listOf(ActCommand(actType = actType, oid = oid, attributes = emptyList())))
                 .getOrDefault(response)
@@ -1192,7 +1191,6 @@ package com.vr300manager.app.feature.validation.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -2107,4 +2105,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())33
+    raise SystemExit(main())
