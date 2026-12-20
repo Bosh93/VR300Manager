@@ -25,24 +25,37 @@ class Vr300V2CryptoEngine {
     var credentialMd5Hex: String = ""
         private set
 
+    private var cachedKeySpec: SecretKeySpec? = null
+    private var cachedIvSpec: IvParameterSpec? = null
+    private var cachedNnHex: String = ""
+    private var cachedEeHex: String = ""
+    private var cachedN: BigInteger? = null
+    private var cachedE: BigInteger? = null
+    private var cachedModulusBytes: Int = 64
+
     fun initializeSessionCredentials(username: String, password: String) {
         aesKey = generateRandomAscii(AES_KEY_CHAR_LENGTH)
         aesIv = generateRandomAscii(AES_KEY_CHAR_LENGTH)
         credentialMd5Hex = md5Hex("$username$password")
+        cachedKeySpec = SecretKeySpec(aesKey.toByteArray(StandardCharsets.UTF_8), "AES")
+        cachedIvSpec = IvParameterSpec(aesIv.toByteArray(StandardCharsets.UTF_8))
     }
 
     fun clearSessionSecrets() {
         aesKey = ""
         aesIv = ""
         credentialMd5Hex = ""
+        cachedKeySpec = null
+        cachedIvSpec = null
+        cachedNnHex = ""
+        cachedEeHex = ""
+        cachedN = null
+        cachedE = null
     }
 
     fun aesEncryptBase64(plaintext: String): String {
-        require(aesKey.length == 16 && aesIv.length == 16) {
-            "AES session key/IV not initialized."
-        }
-        val keySpec = SecretKeySpec(aesKey.toByteArray(StandardCharsets.UTF_8), "AES")
-        val ivSpec = IvParameterSpec(aesIv.toByteArray(StandardCharsets.UTF_8))
+        val keySpec = cachedKeySpec ?: error("AES session key not initialized.")
+        val ivSpec = cachedIvSpec ?: error("AES session IV not initialized.")
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
         cipher.init(Cipher.ENCRYPT_MODE, keySpec, ivSpec)
         val encrypted = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
@@ -50,12 +63,9 @@ class Vr300V2CryptoEngine {
     }
 
     fun aesDecryptBase64(base64Ciphertext: String): String {
-        require(aesKey.length == 16 && aesIv.length == 16) {
-            "AES session key/IV not initialized."
-        }
+        val keySpec = cachedKeySpec ?: error("AES session key not initialized.")
+        val ivSpec = cachedIvSpec ?: error("AES session IV not initialized.")
         val cipherBytes = Base64.decode(base64Ciphertext.trim(), Base64.DEFAULT)
-        val keySpec = SecretKeySpec(aesKey.toByteArray(StandardCharsets.UTF_8), "AES")
-        val ivSpec = IvParameterSpec(aesIv.toByteArray(StandardCharsets.UTF_8))
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
         cipher.init(Cipher.DECRYPT_MODE, keySpec, ivSpec)
         val plainBytes = cipher.doFinal(cipherBytes)
@@ -82,14 +92,19 @@ class Vr300V2CryptoEngine {
         return rsaEncryptNoPaddingHex(signaturePlain, nnHex, eeHex)
     }
 
-    /**
-     * Matches TP-Link VR300 V2 tpEncrypt.js:
-     * rsaEncrypt(plaintext, nn, ee, 512, 0) -> flag=0 selects nopadding with 64-byte blocks.
-     */
     fun rsaEncryptNoPaddingHex(plaintext: String, nnHex: String, eeHex: String): String {
-        val n = BigInteger(nnHex.trim(), 16)
-        val e = BigInteger(eeHex.trim(), 16)
-        val modulusBytes = (nnHex.trim().length / 2).coerceAtLeast(64)
+        val cleanNn = nnHex.trim()
+        val cleanEe = eeHex.trim()
+        if (cleanNn != cachedNnHex || cleanEe != cachedEeHex || cachedN == null || cachedE == null) {
+            cachedNnHex = cleanNn
+            cachedEeHex = cleanEe
+            cachedN = BigInteger(cleanNn, 16)
+            cachedE = BigInteger(cleanEe, 16)
+            cachedModulusBytes = (cleanNn.length / 2).coerceAtLeast(64)
+        }
+        val n = cachedN!!
+        val e = cachedE!!
+        val modulusBytes = cachedModulusBytes
         val expectedHexChunkLen = modulusBytes * 2
 
         val inputBytes = plaintext.toByteArray(StandardCharsets.UTF_8)

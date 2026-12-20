@@ -102,6 +102,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun logout() {
         viewModelScope.launch {
             sessionRepo.disconnect()
+            dashboardRepo.resetCapabilityCache()
             _uiState.update { it.copy(snapshot = null, isRefreshing = false) }
         }
     }

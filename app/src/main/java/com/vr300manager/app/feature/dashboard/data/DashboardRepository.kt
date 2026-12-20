@@ -2,7 +2,7 @@ package com.vr300manager.app.feature.dashboard.data
 
 import com.vr300manager.app.core.router.mib.ActCommand
 import com.vr300manager.app.core.router.mib.ActType
-import com.vr300manager.app.core.router.mib.MibBatchResponse
+import com.vr300manager.app.core.router.mib.MibObjectInstance
 import com.vr300manager.app.core.router.model.FeatureState
 import com.vr300manager.app.core.router.model.LimitationSource
 import com.vr300manager.app.core.router.session.Vr300V2SessionClient
@@ -20,83 +20,195 @@ import java.time.format.DateTimeFormatter
 
 class DashboardRepository(private val client: Vr300V2SessionClient) {
 
+    private var capabilitiesResolved = false
+    private var dslStatsSupported = false
+    private var dslStatsError: String = ""
+    private var lanIpSupported = false
+    private var lanIpError: String = ""
+    private var lanDhcpSupported = false
+    private var wlanSupported = false
+    private var wlanError: String = ""
+    private var guestWlanSupported = false
+    private var connTypeSupported = false
+
+    fun resetCapabilityCache() {
+        capabilitiesResolved = false
+        dslStatsSupported = false
+        dslStatsError = ""
+        lanIpSupported = false
+        lanIpError = ""
+        lanDhcpSupported = false
+        wlanSupported = false
+        wlanError = ""
+        guestWlanSupported = false
+        connTypeSupported = false
+    }
+
     suspend fun fetchDashboard(): DashboardSnapshot {
-        val identity = loadIdentity()
-        val mode = (identity as? FeatureState.Available)?.data?.operationMode ?: "Unknown"
-        val wan = loadWan()
-        val dsl = loadDsl(mode)
-        val lan = loadLan()
-        val wireless = loadWireless()
-        val clients = loadClients()
+        if (!capabilitiesResolved) {
+            probeOptionalCapabilitiesOnce()
+        }
+
+        // Build a single batched /cgi_gdpr call using only verified OIDs
+        val commands = mutableListOf<ActCommand>()
+        val keyMap = mutableMapOf<String, Int>()
+
+        fun addCmd(tag: String, cmd: ActCommand) {
+            keyMap[tag] = commands.size
+            commands += cmd
+        }
+
+        addCmd("DEV", ActCommand(ActType.GET, "IGD_DEV_INFO", attributes = listOf("modelName", "hardwareVersion", "softwareVersion", "upTime")))
+        addCmd("MODE", ActCommand(ActType.GET, "SYS_MODE", attributes = listOf("mode")))
+        addCmd("PPP", ActCommand(ActType.GL, "WAN_PPP_CONN", attributes = listOf("name", "enable", "connectionStatus", "externalIPAddress", "defaultGateway", "DNSServers")))
+        addCmd("IP", ActCommand(ActType.GL, "WAN_IP_CONN", attributes = listOf("name", "enable", "connectionStatus", "externalIPAddress", "defaultGateway", "DNSServers")))
+        addCmd("DSL", ActCommand(ActType.GL, "WAN_DSL_INTF_CFG", attributes = listOf("status", "modulationType", "downstreamCurrRate", "upstreamCurrRate", "downstreamMaxRate", "upstreamMaxRate", "downstreamNoiseMargin", "upstreamNoiseMargin", "downstreamAttenuation", "upstreamAttenuation")))
+
+        val hostAttrs = if (connTypeSupported) {
+            listOf("hostName", "IPAddress", "MACAddress", "X_TP_ConnType", "active")
+        } else {
+            listOf("hostName", "IPAddress", "MACAddress", "active")
+        }
+        addCmd("HOSTS", ActCommand(ActType.GL, "LAN_HOST_ENTRY", attributes = hostAttrs))
+
+        if (dslStatsSupported) {
+            addCmd("DSL_STATS", ActCommand(ActType.GL, "WAN_DSL_INTF_STATS_TOTAL", attributes = listOf("CRCErrors", "FECErrors")))
+        }
+        if (lanIpSupported) {
+            addCmd("LAN_IP", ActCommand(ActType.GL, "LAN_IP_INTF", attributes = listOf("IPInterfaceIPAddress", "IPInterfaceSubnetMask", "X_TP_MACAddress")))
+        }
+        if (lanDhcpSupported) {
+            addCmd("DHCP", ActCommand(ActType.GET, "LAN_HOST_CFG", stack = "1,0,0,0,0,0", attributes = listOf("DHCPServerEnable")))
+        }
+        if (wlanSupported) {
+            addCmd("WLAN", ActCommand(ActType.GL, "LAN_WLAN", attributes = listOf("enable", "X_TP_Band", "SSID", "channel")))
+        }
+        if (guestWlanSupported) {
+            addCmd("GUEST", ActCommand(ActType.GL, "LAN_WLAN_GUESTNET", attributes = listOf("enable", "name")))
+        }
+
+        val batchResult = client.executeAct(commands)
+        val batch = batchResult.getOrNull()
         val nowUtc = DateTimeFormatter.ISO_INSTANT.format(Instant.now().atOffset(ZoneOffset.UTC))
+
+        if (batch == null || batch.errorCode != 0) {
+            val errMsg = batchResult.exceptionOrNull()?.message
+                ?: "Batch request returned [error]${batch?.errorCode}"
+            val unavail = FeatureState.Unavailable(errMsg, LimitationSource.NETWORK)
+            return DashboardSnapshot(nowUtc, unavail, unavail, unavail, unavail, unavail, unavail)
+        }
+
+        val byBlock = batch.instances.groupBy { it.blockIndex }
+
+        val devList = keyMap["DEV"]?.let { byBlock[it] }.orEmpty()
+        val modeList = keyMap["MODE"]?.let { byBlock[it] }.orEmpty()
+        val pppList = keyMap["PPP"]?.let { byBlock[it] }.orEmpty()
+        val ipList = keyMap["IP"]?.let { byBlock[it] }.orEmpty()
+        val dslList = keyMap["DSL"]?.let { byBlock[it] }.orEmpty()
+        val dslStatsList = keyMap["DSL_STATS"]?.let { byBlock[it] }.orEmpty()
+        val lanIpList = keyMap["LAN_IP"]?.let { byBlock[it] }.orEmpty()
+        val dhcpList = keyMap["DHCP"]?.let { byBlock[it] }.orEmpty()
+        val wlanList = keyMap["WLAN"]?.let { byBlock[it] }.orEmpty()
+        val guestList = keyMap["GUEST"]?.let { byBlock[it] }.orEmpty()
+        val hostsList = keyMap["HOSTS"]?.let { byBlock[it] }.orEmpty()
+
+        val identity = buildIdentity(devList, modeList)
+        val opMode = (identity as? FeatureState.Available)?.data?.operationMode ?: "Unknown"
 
         return DashboardSnapshot(
             refreshedAtUtc = nowUtc,
             identity = identity,
-            wan = wan,
-            dsl = dsl,
-            lan = lan,
-            wireless = wireless,
-            clients = clients
+            wan = buildWan(pppList, ipList),
+            dsl = buildDsl(opMode, dslList, dslStatsList),
+            lan = buildLan(lanIpList, dhcpList),
+            wireless = buildWireless(wlanList, guestList),
+            clients = buildClients(hostsList)
         )
     }
 
-    private suspend fun loadIdentity(): FeatureState<DeviceIdentity> {
-        val devRes = querySafe(
-            ActCommand(
-                ActType.GET,
-                "IGD_DEV_INFO",
-                attributes = listOf("modelName", "hardwareVersion", "softwareVersion", "upTime")
+    private suspend fun probeOptionalCapabilitiesOnce() {
+        // 1. Try all optional OIDs together in a single batch first
+        val probeAll = client.executeAct(
+            listOf(
+                ActCommand(ActType.GL, "WAN_DSL_INTF_STATS_TOTAL", attributes = listOf("CRCErrors", "FECErrors")),
+                ActCommand(ActType.GL, "LAN_IP_INTF", attributes = listOf("IPInterfaceIPAddress", "IPInterfaceSubnetMask", "X_TP_MACAddress")),
+                ActCommand(ActType.GET, "LAN_HOST_CFG", stack = "1,0,0,0,0,0", attributes = listOf("DHCPServerEnable")),
+                ActCommand(ActType.GL, "LAN_WLAN", attributes = listOf("enable", "X_TP_Band", "SSID", "channel")),
+                ActCommand(ActType.GL, "LAN_WLAN_GUESTNET", attributes = listOf("enable", "name")),
+                ActCommand(ActType.GL, "LAN_HOST_ENTRY", attributes = listOf("hostName", "IPAddress", "MACAddress", "X_TP_ConnType", "active"))
             )
-        )
-        val modeRes = querySafe(
-            ActCommand(ActType.GET, "SYS_MODE", attributes = listOf("mode"))
-        )
+        ).getOrNull()
 
-        val dev = devRes.getOrElse {
-            return FeatureState.Unavailable("Unable to read IGD_DEV_INFO: ${it.message}", LimitationSource.NETWORK)
+        if (probeAll != null && probeAll.errorCode == 0) {
+            dslStatsSupported = true
+            lanIpSupported = true
+            lanDhcpSupported = true
+            wlanSupported = true
+            guestWlanSupported = true
+            connTypeSupported = true
+            capabilitiesResolved = true
+            return
         }
-        if (dev.errorCode != 0 || dev.instances.isEmpty()) {
-            return FeatureState.Unavailable("IGD_DEV_INFO returned [error]${dev.errorCode}", LimitationSource.FIRMWARE)
-        }
-        val props = dev.instances.first().properties
-        val modeProps = modeRes.getOrNull()?.takeIf { it.errorCode == 0 }?.instances?.firstOrNull()?.properties.orEmpty()
 
+        // 2. If any optional item caused an error, test individually once and cache the result
+        probeSingle("WAN_DSL_INTF_STATS_TOTAL", ActCommand(ActType.GL, "WAN_DSL_INTF_STATS_TOTAL", attributes = listOf("CRCErrors", "FECErrors")))
+            .also { (ok, err) -> dslStatsSupported = ok; dslStatsError = err }
+
+        probeSingle("LAN_IP_INTF", ActCommand(ActType.GL, "LAN_IP_INTF", attributes = listOf("IPInterfaceIPAddress", "IPInterfaceSubnetMask", "X_TP_MACAddress")))
+            .also { (ok, err) -> lanIpSupported = ok; lanIpError = err }
+
+        probeSingle("LAN_HOST_CFG", ActCommand(ActType.GET, "LAN_HOST_CFG", stack = "1,0,0,0,0,0", attributes = listOf("DHCPServerEnable")))
+            .also { (ok, _) -> lanDhcpSupported = ok }
+
+        probeSingle("LAN_WLAN", ActCommand(ActType.GL, "LAN_WLAN", attributes = listOf("enable", "X_TP_Band", "SSID", "channel")))
+            .also { (ok, err) -> wlanSupported = ok; wlanError = err }
+
+        probeSingle("LAN_WLAN_GUESTNET", ActCommand(ActType.GL, "LAN_WLAN_GUESTNET", attributes = listOf("enable", "name")))
+            .also { (ok, _) -> guestWlanSupported = ok }
+
+        probeSingle("LAN_HOST_ENTRY(X_TP_ConnType)", ActCommand(ActType.GL, "LAN_HOST_ENTRY", attributes = listOf("hostName", "IPAddress", "MACAddress", "X_TP_ConnType", "active")))
+            .also { (ok, _) -> connTypeSupported = ok }
+
+        capabilitiesResolved = true
+    }
+
+    private suspend fun probeSingle(label: String, cmd: ActCommand): Pair<Boolean, String> {
+        val res = client.executeAct(listOf(cmd)).getOrNull()
+        return if (res != null && res.errorCode == 0) {
+            true to ""
+        } else {
+            false to "$label returned [error]${res?.errorCode ?: "network"}"
+        }
+    }
+
+    private fun buildIdentity(
+        devList: List<MibObjectInstance>,
+        modeList: List<MibObjectInstance>
+    ): FeatureState<DeviceIdentity> {
+        val p = devList.firstOrNull()?.properties
+            ?: return FeatureState.Unavailable("IGD_DEV_INFO returned no instances.", LimitationSource.FIRMWARE)
+        val mode = modeList.firstOrNull()?.properties?.get("mode") ?: "Unknown"
         return FeatureState.Available(
             DeviceIdentity(
-                modelName = props["modelName"] ?: "Archer VR300",
-                hardwareVersion = props["hardwareVersion"] ?: "Unknown",
-                firmwareVersion = props["softwareVersion"] ?: "Unknown",
-                uptimeSeconds = props["upTime"]?.toLongOrNull() ?: 0L,
-                operationMode = modeProps["mode"] ?: "Unknown"
+                modelName = p["modelName"] ?: "Archer VR300",
+                hardwareVersion = p["hardwareVersion"] ?: "Unknown",
+                firmwareVersion = p["softwareVersion"] ?: "Unknown",
+                uptimeSeconds = p["upTime"]?.toLongOrNull() ?: 0L,
+                operationMode = mode
             )
         )
     }
 
-    private suspend fun loadWan(): FeatureState<WanSummary> {
-        val ppp = querySafe(
-            ActCommand(
-                ActType.GL,
-                "WAN_PPP_CONN",
-                attributes = listOf("name", "enable", "connectionStatus", "externalIPAddress", "defaultGateway", "DNSServers")
-            )
-        ).getOrNull()
-
-        val ip = querySafe(
-            ActCommand(
-                ActType.GL,
-                "WAN_IP_CONN",
-                attributes = listOf("name", "enable", "connectionStatus", "externalIPAddress", "defaultGateway", "DNSServers")
-            )
-        ).getOrNull()
-
-        val activePpp = ppp?.takeIf { it.errorCode == 0 }?.instances?.firstOrNull {
-            it.properties["enable"] == "1" || it.properties["connectionStatus"].equals("Connected", true)
-        } ?: ppp?.takeIf { it.errorCode == 0 }?.instances?.firstOrNull()
-
-        val activeIp = ip?.takeIf { it.errorCode == 0 }?.instances?.firstOrNull {
-            it.properties["enable"] == "1" || it.properties["connectionStatus"].equals("Connected", true)
-        } ?: ip?.takeIf { it.errorCode == 0 }?.instances?.firstOrNull()
+    private fun buildWan(
+        pppList: List<MibObjectInstance>,
+        ipList: List<MibObjectInstance>
+    ): FeatureState<WanSummary> {
+        val activePpp = pppList.firstOrNull {
+            it.properties["connectionStatus"].equals("Connected", true)
+        } ?: pppList.firstOrNull()
+        val activeIp = ipList.firstOrNull {
+            it.properties["connectionStatus"].equals("Connected", true)
+        } ?: ipList.firstOrNull()
 
         val chosen = when {
             activePpp != null && activePpp.properties["connectionStatus"].equals("Connected", true) -> "PPPoE" to activePpp.properties
@@ -104,15 +216,10 @@ class DashboardRepository(private val client: Vr300V2SessionClient) {
             activePpp != null -> "PPPoE" to activePpp.properties
             activeIp != null -> "IPoE/DHCP" to activeIp.properties
             else -> null
-        } ?: return FeatureState.Unavailable("No configured WAN_PPP_CONN or WAN_IP_CONN instances found.", LimitationSource.FIRMWARE)
+        } ?: return FeatureState.Unavailable("No configured WAN connections found.", LimitationSource.FIRMWARE)
 
         val (connType, p) = chosen
-        val dns = p["DNSServers"]
-            ?.split(",")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() && it != "0.0.0.0" }
-            .orEmpty()
-
+        val dns = p["DNSServers"]?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() && it != "0.0.0.0" }.orEmpty()
         return FeatureState.Available(
             WanSummary(
                 activeName = p["name"] ?: connType,
@@ -125,51 +232,22 @@ class DashboardRepository(private val client: Vr300V2SessionClient) {
         )
     }
 
-    private suspend fun loadDsl(operationMode: String): FeatureState<DslSummary> {
-        if (!operationMode.equals("DSL", ignoreCase = true) && !operationMode.equals("Unknown", ignoreCase = true)) {
-            return FeatureState.Unavailable(
-                "Router is in $operationMode mode (DSL modem interface inactive).",
-                LimitationSource.MODE
-            )
+    private fun buildDsl(
+        opMode: String,
+        dslList: List<MibObjectInstance>,
+        statsList: List<MibObjectInstance>
+    ): FeatureState<DslSummary> {
+        if (!opMode.equals("DSL", ignoreCase = true) && !opMode.equals("Unknown", ignoreCase = true)) {
+            return FeatureState.Unavailable("Router is in $opMode mode.", LimitationSource.MODE)
         }
-
-        val dslResp = querySafe(
-            ActCommand(
-                ActType.GL,
-                "WAN_DSL_INTF_CFG",
-                attributes = listOf(
-                    "status", "modulationType", "X_TP_AnnexType",
-                    "downstreamCurrRate", "upstreamCurrRate",
-                    "downstreamMaxRate", "upstreamMaxRate",
-                    "downstreamNoiseMargin", "upstreamNoiseMargin",
-                    "downstreamAttenuation", "upstreamAttenuation"
-                )
-            )
-        ).getOrElse {
-            return FeatureState.Unavailable("Failed to read WAN_DSL_INTF_CFG: ${it.message}", LimitationSource.NETWORK)
-        }
-
-        if (dslResp.errorCode != 0) {
-            return FeatureState.Unavailable("WAN_DSL_INTF_CFG returned [error]${dslResp.errorCode}", LimitationSource.FIRMWARE)
-        }
-
-        val active = dslResp.instances.firstOrNull {
+        val active = dslList.firstOrNull {
             val st = it.properties["status"].orEmpty()
             st.isNotBlank() && !st.equals("Disabled", ignoreCase = true)
-        } ?: dslResp.instances.firstOrNull()
+        } ?: dslList.firstOrNull()
             ?: return FeatureState.Unavailable("No DSL interface slots returned.", LimitationSource.HARDWARE)
 
-        val statsResp = querySafe(
-            ActCommand(
-                ActType.GL,
-                "WAN_DSL_INTF_STATS_TOTAL",
-                attributes = listOf("CRCErrors", "FECErrors", "ATUCCRCErrors", "ATUCFECErrors")
-            )
-        ).getOrNull()
-
-        val statProps = statsResp?.takeIf { it.errorCode == 0 }?.instances?.firstOrNull()?.properties.orEmpty()
         val p = active.properties
-
+        val st = statsList.firstOrNull()?.properties.orEmpty()
         return FeatureState.Available(
             DslSummary(
                 status = p["status"] ?: "Unknown",
@@ -183,151 +261,70 @@ class DashboardRepository(private val client: Vr300V2SessionClient) {
                 snrUpTenthsDb = p["upstreamNoiseMargin"]?.toIntOrNull(),
                 attenDownTenthsDb = p["downstreamAttenuation"]?.toIntOrNull(),
                 attenUpTenthsDb = p["upstreamAttenuation"]?.toIntOrNull(),
-                crcErrors = statProps["CRCErrors"]?.toLongOrNull(),
-                fecErrors = statProps["FECErrors"]?.toLongOrNull()
+                crcErrors = st["CRCErrors"]?.toLongOrNull(),
+                fecErrors = st["FECErrors"]?.toLongOrNull()
             )
         )
     }
 
-    private suspend fun loadLan(): FeatureState<LanSummary> {
-        val lanResp = querySafe(
-            ActCommand(
-                ActType.GL,
-                "LAN_IP_INTF",
-                attributes = listOf("IPInterfaceIPAddress", "IPInterfaceSubnetMask", "X_TP_MACAddress")
-            )
-        ).getOrElse {
-            return FeatureState.Unavailable("Failed to read LAN_IP_INTF: ${it.message}", LimitationSource.NETWORK)
+    private fun buildLan(
+        lanIpList: List<MibObjectInstance>,
+        dhcpList: List<MibObjectInstance>
+    ): FeatureState<LanSummary> {
+        if (!lanIpSupported) {
+            return FeatureState.Unavailable(lanIpError.ifBlank { "LAN_IP_INTF unavailable." }, LimitationSource.FIRMWARE)
         }
-
-        if (lanResp.errorCode != 0 || lanResp.instances.isEmpty()) {
-            return FeatureState.Unavailable("LAN_IP_INTF returned [error]${lanResp.errorCode}", LimitationSource.FIRMWARE)
-        }
-
-        val p = lanResp.instances.first().properties
-        val dhcpResp = querySafe(
-            ActCommand(
-                ActType.GET,
-                "LAN_HOST_CFG",
-                stack = "1,0,0,0,0,0",
-                attributes = listOf("DHCPServerEnable")
-            )
-        ).getOrNull()
-
-        val dhcpEnabled = dhcpResp?.takeIf { it.errorCode == 0 }?.instances?.firstOrNull()
-            ?.properties?.get("DHCPServerEnable")?.let { it == "1" }
-
+        val p = lanIpList.firstOrNull()?.properties
+            ?: return FeatureState.Unavailable("No LAN_IP_INTF instances.", LimitationSource.FIRMWARE)
+        val dhcp = dhcpList.firstOrNull()?.properties?.get("DHCPServerEnable")?.let { it == "1" }
         return FeatureState.Available(
             LanSummary(
                 gatewayIp = p["IPInterfaceIPAddress"] ?: "Unknown",
                 subnetMask = p["IPInterfaceSubnetMask"] ?: "Unknown",
                 macAddress = p["X_TP_MACAddress"],
-                dhcpEnabled = dhcpEnabled
+                dhcpEnabled = dhcp
             )
         )
     }
 
-    private suspend fun loadWireless(): FeatureState<WirelessSummary> {
-        // Use verified TR-098 attributes; fall back to minimal set if firmware rejects optional fields
-        var wlanResp = querySafe(
-            ActCommand(
-                ActType.GL,
-                "LAN_WLAN",
-                attributes = listOf("enable", "SSID", "X_TP_Band", "channel", "X_TP_Bandwidth")
-            )
-        ).getOrElse {
-            return FeatureState.Unavailable("Failed to read LAN_WLAN: ${it.message}", LimitationSource.NETWORK)
+    private fun buildWireless(
+        wlanList: List<MibObjectInstance>,
+        guestList: List<MibObjectInstance>
+    ): FeatureState<WirelessSummary> {
+        if (!wlanSupported) {
+            return FeatureState.Unavailable(wlanError.ifBlank { "LAN_WLAN unavailable." }, LimitationSource.FIRMWARE)
         }
-
-        if (wlanResp.errorCode != 0) {
-            wlanResp = querySafe(
-                ActCommand(
-                    ActType.GL,
-                    "LAN_WLAN",
-                    attributes = listOf("enable", "X_TP_Band", "SSID", "channel")
-                )
-            ).getOrDefault(wlanResp)
-        }
-
-        if (wlanResp.errorCode != 0) {
-            return FeatureState.Unavailable(
-                "LAN_WLAN returned [error]${wlanResp.errorCode} on this firmware build.",
-                LimitationSource.FIRMWARE
-            )
-        }
-
-        val radios = wlanResp.instances.mapIndexed { idx, inst ->
+        val radios = wlanList.mapIndexed { idx, inst ->
             val p = inst.properties
             WlanRadioSummary(
                 bandLabel = p["X_TP_Band"] ?: if (idx == 0) "2.4GHz" else "5GHz",
-                ssid = p["SSID"] ?: "(Hidden/Unset)",
+                ssid = p["SSID"] ?: "(Unset)",
                 enabled = p["enable"] == "1",
                 channel = p["channel"] ?: "Auto",
                 bandwidth = p["X_TP_Bandwidth"]
             )
         }
-
-        val guestResp = querySafe(
-            ActCommand(ActType.GL, "LAN_WLAN_GUESTNET", attributes = listOf("enable", "name"))
-        ).getOrNull()
-
-        val guests = guestResp?.takeIf { it.errorCode == 0 }?.instances.orEmpty()
-        val g24 = guests.getOrNull(0)?.properties?.get("enable")?.let { it == "1" }
-        val g5 = guests.getOrNull(1)?.properties?.get("enable")?.let { it == "1" }
-
-        return FeatureState.Available(
-            WirelessSummary(
-                radios = radios,
-                guest24Enabled = g24,
-                guest5Enabled = g5
-            )
-        )
+        val g24 = guestList.getOrNull(0)?.properties?.get("enable")?.let { it == "1" }
+        val g5 = guestList.getOrNull(1)?.properties?.get("enable")?.let { it == "1" }
+        return FeatureState.Available(WirelessSummary(radios, g24, g5))
     }
 
-    private suspend fun loadClients(): FeatureState<ClientsSummary> {
-        var hostResp = querySafe(
-            ActCommand(
-                ActType.GL,
-                "LAN_HOST_ENTRY",
-                attributes = listOf("hostName", "IPAddress", "MACAddress", "X_TP_ConnType", "active")
-            )
-        ).getOrElse {
-            return FeatureState.Unavailable("Failed to read LAN_HOST_ENTRY: ${it.message}", LimitationSource.NETWORK)
-        }
-
-        if (hostResp.errorCode != 0) {
-            hostResp = querySafe(
-                ActCommand(
-                    ActType.GL,
-                    "LAN_HOST_ENTRY",
-                    attributes = listOf("hostName", "IPAddress", "MACAddress", "active")
-                )
-            ).getOrDefault(hostResp)
-        }
-
-        if (hostResp.errorCode != 0) {
-            return FeatureState.Unavailable("LAN_HOST_ENTRY returned [error]${hostResp.errorCode}", LimitationSource.FIRMWARE)
-        }
-
-        val items = hostResp.instances
-        val activeItems = items.filter { it.properties["active"] == "1" }
-        val hasConnType = items.any { it.properties.containsKey("X_TP_ConnType") }
-        val wired = if (hasConnType) {
-            activeItems.count { it.properties["X_TP_ConnType"].orEmpty().contains("Eth", ignoreCase = true) || it.properties["X_TP_ConnType"] == "0" }
+    private fun buildClients(hostsList: List<MibObjectInstance>): FeatureState<ClientsSummary> {
+        val activeItems = hostsList.filter { it.properties["active"] == "1" }
+        val wired = if (connTypeSupported) {
+            activeItems.count {
+                val t = it.properties["X_TP_ConnType"].orEmpty()
+                t.contains("Eth", ignoreCase = true) || t == "0"
+            }
         } else null
         val wireless = if (wired != null) (activeItems.size - wired).coerceAtLeast(0) else null
-
         return FeatureState.Available(
             ClientsSummary(
-                totalKnown = items.size,
+                totalKnown = hostsList.size,
                 activeCount = activeItems.size,
                 wiredCount = wired,
                 wirelessCount = wireless
             )
         )
-    }
-
-    private suspend fun querySafe(cmd: ActCommand): Result<MibBatchResponse> {
-        return client.executeAct(listOf(cmd))
     }
 }
