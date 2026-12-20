@@ -1,0 +1,164 @@
+name: Build VR300Manager Debug APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scaffold-and-build:
+    name: Unpack Project & Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository (main)
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Unpack Milestone Scaffold (if present)
+        id: scaffold
+        run: |
+          if [ -f "milestone0_scaffold.py" ]; then
+            echo "Found milestone0_scaffold.py — generating Android project structure..."
+            python3 milestone0_scaffold.py
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            rm -f milestone0_scaffold.py
+            git add -A
+
+            if ! git diff --cached --quiet; then
+              git commit -m "Auto-scaffold Milestone 0 Android project structure"
+              git push origin HEAD:main
+              echo "Scaffolded files committed to main."
+            else
+              echo "No file changes detected after scaffold."
+            fi
+          else
+            echo "No scaffold file present; building existing repository files."
+          fi
+
+      - name: Check Android Project Readiness
+        id: check_project
+        run: |
+          if [ -f "settings.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
+            echo "has_project=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_project=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Waiting for File 2 (\`milestone0_scaffold.py\`)"
+              echo ""
+              echo "The build workflow is installed and ready. Now create **\`milestone0_scaffold.py\`** in the root of your \`main\` branch to generate the Android project and compile your APK."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Set Up JDK 17
+        if: steps.check_project.outputs.has_project == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set Up Gradle 8.11.1
+        if: steps.check_project.outputs.has_project == 'true'
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Ensure Android SDK Licenses Accepted
+        if: steps.check_project.outputs.has_project == 'true'
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Compile Debug APK
+        if: steps.check_project.outputs.has_project == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle_build.log
+
+      - name: Verify & Stage Debug APK
+        if: steps.check_project.outputs.has_project == 'true'
+        id: stage_apk
+        run: |
+          APK_SOURCE="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SOURCE" ]; then
+            echo "ERROR: Expected APK not found at $APK_SOURCE"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$APK_SOURCE" dist/VR300Manager-debug.apk
+          APK_SIZE=$(du -h dist/VR300Manager-debug.apk | cut -f1)
+          APK_SHA=$(sha256sum dist/VR300Manager-debug.apk | awk '{print $1}')
+          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
+          echo "apk_sha=$APK_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Downloadable APK Artifact
+        if: steps.check_project.outputs.has_project == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: VR300Manager-debug-apk
+          path: dist/VR300Manager-debug.apk
+          retention-days: 30
+
+      - name: Publish Direct APK to GitHub Releases
+        if: steps.check_project.outputs.has_project == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-debug"
+          NOTES="Automated debug APK build for commit ${GITHUB_SHA} (Size: ${{ steps.stage_apk.outputs.apk_size }})"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Latest VR300Manager Debug APK" \
+              --notes "$NOTES"
+          else
+            gh release edit "$TAG" --notes "$NOTES"
+          fi
+          gh release upload "$TAG" dist/VR300Manager-debug.apk --clobber
+
+      - name: Write Build Success Summary
+        if: success() && steps.check_project.outputs.has_project == 'true'
+        run: |
+          {
+            echo "### VR300Manager Debug APK Built Successfully"
+            echo ""
+            echo "- **APK File:** \`VR300Manager-debug.apk\`"
+            echo "- **Size:** \`${{ steps.stage_apk.outputs.apk_size }}\`"
+            echo "- **SHA-256:** \`${{ steps.stage_apk.outputs.apk_sha }}\`"
+            echo "- **Download Option 1 (Artifact):** Scroll down to **Artifacts** on this page and tap **\`VR300Manager-debug-apk\`**."
+            echo "- **Download Option 2 (Direct APK):** Open your repository **Releases** page and tap **\`VR300Manager-debug.apk\`**."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report Build Failure Diagnostics
+        if: failure()
+        run: |
+          {
+            echo "### Android Build Failed"
+            echo ""
+            if [ -f "gradle_build.log" ]; then
+              echo "Last 80 lines of \`gradle_build.log\`:"
+              echo '```text'
+              tail -n 80 gradle_build.log
+              echo '```'
+            else
+              echo "Failure occurred before Gradle compilation started. Check the failed step above."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Failure Build Log
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gradle-failure-log
+          path: gradle_build.log
+          if-no-files-found: ignore
+          retention-days: 7
