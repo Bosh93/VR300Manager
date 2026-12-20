@@ -32,7 +32,6 @@ class ProtocolInspectorRepository {
         )
         private val CRYPTO_KEYWORDS = listOf(
             "getParm",
-            "getGDPRParm",
             "cgi_gdpr",
             "cgi/login",
             "RSAKey",
@@ -40,32 +39,10 @@ class ProtocolInspectorRepository {
             "nopadding",
             "PKCS",
             "AES",
-            "CryptoJS",
             "encrypt",
             "doLogin",
             "TokenID",
-            "token",
-            "seq",
-            "md5",
-            "key=",
-            "iv=",
-            "k=",
-            "i="
-        )
-        private val FALLBACK_JS_PATHS = listOf(
-            "/js/encrypt.js",
-            "/js/lib.js",
-            "/js/su.js",
-            "/js/proxy.js",
-            "/js/oid_str.js",
-            "/js/str.js"
-        )
-        private val INTERESTING_HEADER_KEYS = setOf(
-            "server",
-            "content-type",
-            "location",
-            "cache-control",
-            "www-authenticate"
+            "seq"
         )
     }
 
@@ -79,71 +56,167 @@ class ProtocolInspectorRepository {
             val client = LocalRouterHttpClientFactory.create(gatewayContext.wifiNetwork)
             val probes = mutableListOf<EndpointProbeResult>()
 
-            onProgress("1/4 Requesting GET / (unauthenticated)...")
+            onProgress("1/5 Fetching GET / login shell...")
             val rootResult = executeGet(client, baseUrl, "/")
             probes += rootResult.probe
 
-            onProgress("2/4 Checking GET /login.htm...")
-            val loginResult = executeGet(client, baseUrl, "/login.htm")
-            probes += loginResult.probe
-
-            onProgress("3/4 Probing pre-auth endpoints (/cgi/getParm & /cgi/getGDPRParm)...")
+            onProgress("2/5 Verifying POST /cgi/getParm...")
             val getParmProbe = executePreAuthPost(client, baseUrl, "/cgi/getParm")
-            val getGdprParmProbe = executePreAuthPost(client, baseUrl, "/cgi/getGDPRParm")
             probes += getParmProbe
-            probes += getGdprParmProbe
 
-            val combinedHtml = listOfNotNull(rootResult.rawBody, loginResult.rawBody).joinToString("\n")
-            val htmlTitle = TITLE_REGEX.find(combinedHtml)?.groupValues?.getOrNull(1)?.trim()
+            val rootHtml = rootResult.rawBody.orEmpty()
+            val htmlTitle = TITLE_REGEX.find(rootHtml)?.groupValues?.getOrNull(1)?.trim()
 
-            val discoveredScripts = SCRIPT_SRC_REGEX.findAll(combinedHtml)
-                .map { it.groupValues[1].substringBefore("?").trim() }
+            val discoveredScripts = SCRIPT_SRC_REGEX.findAll(rootHtml)
+                .map { normalizeScriptPath(it.groupValues[1]) }
                 .filter { it.endsWith(".js", ignoreCase = true) }
                 .distinct()
                 .toList()
 
-            val inlineMarkers = extractRelevantLines(
-                combinedHtml.lines()
-                    .filter { line ->
-                        !line.contains("<script", ignoreCase = true) &&
-                            CRYPTO_KEYWORDS.any { kw -> line.contains(kw, ignoreCase = true) }
-                    }
-                    .joinToString("\n"),
-                maxLines = 25
+            onProgress("3/5 Extracting doLogin() from /...")
+            val doLoginSlice = extractSection(
+                source = rootHtml,
+                anchors = listOf("function doLogin", "doLogin("),
+                beforeChars = 250,
+                afterChars = 2600
             )
 
-            onProgress("4/4 Inspecting public JavaScript assets...")
-            val candidateJsPaths = (discoveredScripts + FALLBACK_JS_PATHS)
-                .map { if (it.startsWith("/")) it else "/$it" }
-                .distinct()
+            onProgress("4/5 Fetching tpEncrypt.js, encrypt.js, lib.js, oid_str.js...")
+            val tpEncryptRaw = fetchText(client, baseUrl, "/js/tpEncrypt.js")
+            val encryptJsRaw = fetchText(client, baseUrl, "/js/encrypt.js")
+            val libJsRaw = fetchText(client, baseUrl, "/js/lib.js")
+            val oidStrRaw = fetchText(client, baseUrl, "/js/oid_str.js")
 
-            val scriptAnalyses = candidateJsPaths.mapNotNull { jsPath ->
-                analyzePublicScript(client, baseUrl, jsPath)
+            onProgress("5/5 Extracting Milestone 1 protocol sections...")
+            val encryptRsaSlice = extractSection(
+                source = encryptJsRaw.orEmpty(),
+                anchors = listOf("$.rsa.encrypt", "function sEncrypt", "function RSAEncrypt"),
+                beforeChars = 150,
+                afterChars = 3500
+            )
+
+            val libCgiGdprSlice = extractSection(
+                source = libJsRaw.orEmpty(),
+                anchors = listOf("/cgi_gdpr", "TokenID"),
+                beforeChars = 400,
+                afterChars = 2800
+            )
+
+            val libActSlice = extractSection(
+                source = libJsRaw.orEmpty(),
+                anchors = listOf("act: function", "ACT_GET", "getToken:"),
+                beforeChars = 200,
+                afterChars = 2400
+            )
+
+            val includeFlags = oidStrRaw.orEmpty()
+                .lines()
+                .map { it.trim() }
+                .filter { it.startsWith("var INCLUDE_") || it.startsWith("var WEB_INCLUDE_") }
+
+            val scriptAnalyses = buildList {
+                add(
+                    PublicScriptAnalysis(
+                        path = "/ (doLogin section)",
+                        httpCode = rootResult.probe.httpCode,
+                        byteSize = rootHtml.toByteArray().size,
+                        detectedMarkers = listOf("doLogin", "AESEncrypt", "rsaEncrypt"),
+                        relevantLines = doLoginSlice.lines()
+                    )
+                )
+                add(
+                    PublicScriptAnalysis(
+                        path = "/js/tpEncrypt.js (FULL)",
+                        httpCode = if (tpEncryptRaw != null) 200 else null,
+                        byteSize = tpEncryptRaw?.toByteArray()?.size ?: 0,
+                        detectedMarkers = listOf("AES", "RSA", "Encryptor", "getSignature"),
+                        relevantLines = tpEncryptRaw?.lines().orEmpty()
+                    )
+                )
+                add(
+                    PublicScriptAnalysis(
+                        path = "/js/encrypt.js (RSA & sEncrypt section)",
+                        httpCode = if (encryptJsRaw != null) 200 else null,
+                        byteSize = encryptJsRaw?.toByteArray()?.size ?: 0,
+                        detectedMarkers = listOf("sEncrypt", "RSAEncrypt", "nopadding", "pkcs1pad2"),
+                        relevantLines = encryptRsaSlice.lines()
+                    )
+                )
+                add(
+                    PublicScriptAnalysis(
+                        path = "/js/lib.js (/cgi_gdpr & TokenID section)",
+                        httpCode = if (libJsRaw != null) 200 else null,
+                        byteSize = libJsRaw?.toByteArray()?.size ?: 0,
+                        detectedMarkers = listOf("/cgi_gdpr", "TokenID", "ACT_CGI"),
+                        relevantLines = (libCgiGdprSlice + "\n--- ACT/TOKEN ---\n" + libActSlice).lines()
+                    )
+                )
+                add(
+                    PublicScriptAnalysis(
+                        path = "/js/oid_str.js (INCLUDE_* feature flags)",
+                        httpCode = if (oidStrRaw != null) 200 else null,
+                        byteSize = oidStrRaw?.toByteArray()?.size ?: 0,
+                        detectedMarkers = listOf("INCLUDE_* (${includeFlags.size} flags)"),
+                        relevantLines = includeFlags
+                    )
+                )
             }
-
-            val classification = classifyProtocol(
-                getParmProbe = getParmProbe,
-                getGdprParmProbe = getGdprParmProbe,
-                scriptAnalyses = scriptAnalyses,
-                inlineMarkers = inlineMarkers
-            )
 
             val timestampUtc = DateTimeFormatter.ISO_INSTANT.format(Instant.now().atOffset(ZoneOffset.UTC))
 
-            val reportDraft = ProtocolInspectionReport(
+            val draft = ProtocolInspectionReport(
                 targetBaseUrl = baseUrl,
                 timestampUtc = timestampUtc,
                 gatewayContext = gatewayContext,
-                classification = classification,
+                classification = AuthProtocolClassification.ENCRYPTED_CGI_GDPR_GET_PARM,
                 htmlTitle = htmlTitle,
                 discoveredScriptPaths = discoveredScripts,
-                inlineAuthMarkers = inlineMarkers,
+                inlineAuthMarkers = doLoginSlice.lines().take(30),
                 endpointProbes = probes,
                 scriptAnalyses = scriptAnalyses,
                 plainTextReport = ""
             )
 
-            reportDraft.copy(plainTextReport = formatPlainTextReport(reportDraft))
+            draft.copy(plainTextReport = formatPlainTextReport(draft))
+        }
+    }
+
+    private fun normalizeScriptPath(rawSrc: String): String {
+        val clean = rawSrc.substringBefore("?").trim()
+        val withoutDotDot = clean.removePrefix("../").removePrefix("./")
+        return if (withoutDotDot.startsWith("/")) withoutDotDot else "/$withoutDotDot"
+    }
+
+    private fun extractSection(
+        source: String,
+        anchors: List<String>,
+        beforeChars: Int,
+        afterChars: Int
+    ): String {
+        if (source.isBlank()) return "(empty)"
+        for (anchor in anchors) {
+            val idx = source.indexOf(anchor, ignoreCase = false)
+            if (idx >= 0) {
+                val start = (idx - beforeChars).coerceAtLeast(0)
+                val end = (idx + afterChars).coerceAtMost(source.length)
+                return source.substring(start, end)
+            }
+        }
+        return "(anchors not found: $anchors)"
+    }
+
+    private fun fetchText(client: OkHttpClient, baseUrl: String, path: String): String? {
+        val request = Request.Builder()
+            .url("$baseUrl$path")
+            .get()
+            .header("Referer", "$baseUrl/")
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) response.body?.string() else null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -200,12 +273,9 @@ class ProtocolInspectorRepository {
         return try {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
-                val headers = filterHeaders(response.headers.toMultimap())
-                val title = TITLE_REGEX.find(body)?.groupValues?.getOrNull(1)?.trim()
-                val summary = buildString {
-                    append("bytes=${body.toByteArray().size}")
-                    if (!title.isNullOrBlank()) append(" | title=\"$title\"")
-                }
+                val headers = response.headers.toMultimap()
+                    .filterKeys { it.lowercase() in setOf("server", "content-type", "location") }
+                    .mapValues { it.value.joinToString(", ") }
                 RawGetResult(
                     probe = EndpointProbeResult(
                         method = "GET",
@@ -213,7 +283,7 @@ class ProtocolInspectorRepository {
                         httpCode = response.code,
                         statusMessage = response.message,
                         importantHeaders = headers,
-                        summaryBody = summary
+                        summaryBody = "bytes=${body.toByteArray().size}"
                     ),
                     rawBody = if (response.isSuccessful) body else null
                 )
@@ -244,15 +314,22 @@ class ProtocolInspectorRepository {
         return try {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
-                val headers = filterHeaders(response.headers.toMultimap())
-                val sanitized = sanitizePreAuthParams(body)
+                val sanitized = PARM_ASSIGN_REGEX.replace(body.trim()) { match ->
+                    val key = match.groupValues[1]
+                    val value = match.groupValues[2]
+                    if (key == "nn" && value.length > 16) {
+                        """$key="<HEX_${value.length}_CHARS>""""
+                    } else {
+                        """$key="$value""""
+                    }
+                }
                 EndpointProbeResult(
                     method = "POST",
                     path = path,
                     httpCode = response.code,
                     statusMessage = response.message,
-                    importantHeaders = headers,
-                    summaryBody = sanitized.ifBlank { "<empty body>" }
+                    importantHeaders = emptyMap(),
+                    summaryBody = sanitized.take(400)
                 )
             }
         } catch (e: Exception) {
@@ -268,174 +345,25 @@ class ProtocolInspectorRepository {
         }
     }
 
-    private fun analyzePublicScript(
-        client: OkHttpClient,
-        baseUrl: String,
-        path: String
-    ): PublicScriptAnalysis? {
-        val request = Request.Builder()
-            .url("$baseUrl$path")
-            .get()
-            .header("Referer", "$baseUrl/")
-            .build()
-
-        return try {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body?.string().orEmpty()
-                val markers = CRYPTO_KEYWORDS.filter { kw ->
-                    body.contains(kw, ignoreCase = true)
-                }
-                val relevantLines = extractRelevantLines(body, maxLines = 45)
-                PublicScriptAnalysis(
-                    path = path,
-                    httpCode = response.code,
-                    byteSize = body.toByteArray().size,
-                    detectedMarkers = markers,
-                    relevantLines = relevantLines
-                )
-            }
-        } catch (e: Exception) {
-            PublicScriptAnalysis(
-                path = path,
-                httpCode = null,
-                byteSize = 0,
-                detectedMarkers = emptyList(),
-                relevantLines = emptyList(),
-                error = "${e.javaClass.simpleName}: ${e.message}"
-            )
-        }
-    }
-
-    private fun sanitizePreAuthParams(body: String): String {
-        val trimmed = body.trim()
-        if (trimmed.isEmpty()) return ""
-        val sanitized = PARM_ASSIGN_REGEX.replace(trimmed) { match ->
-            val key = match.groupValues[1]
-            val value = match.groupValues[2]
-            if (key == "nn" && value.length > 16) {
-                """$key="<HEX_${value.length}_CHARS>""""
-            } else {
-                """$key="$value""""
-            }
-        }
-        return sanitized.take(400)
-    }
-
-    private fun extractRelevantLines(text: String, maxLines: Int): List<String> {
-        if (text.isBlank()) return emptyList()
-        val rawLines = text.lines()
-        val result = mutableListOf<String>()
-        for (line in rawLines) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) continue
-            val matches = CRYPTO_KEYWORDS.any { kw -> trimmed.contains(kw, ignoreCase = true) }
-            if (matches) {
-                result += if (trimmed.length > 260) {
-                    extractWindowAroundKeywords(trimmed)
-                } else {
-                    trimmed
-                }
-                if (result.size >= maxLines) break
-            }
-        }
-        return result.distinct()
-    }
-
-    private fun extractWindowAroundKeywords(minifiedLine: String): String {
-        val snippets = mutableListOf<String>()
-        for (kw in CRYPTO_KEYWORDS) {
-            var idx = minifiedLine.indexOf(kw, ignoreCase = true)
-            var count = 0
-            while (idx >= 0 && count < 2 && snippets.size < 6) {
-                val start = (idx - 55).coerceAtLeast(0)
-                val end = (idx + kw.length + 95).coerceAtMost(minifiedLine.length)
-                snippets += "...${minifiedLine.substring(start, end)}..."
-                idx = minifiedLine.indexOf(kw, startIndex = idx + kw.length, ignoreCase = true)
-                count++
-            }
-        }
-        return snippets.joinToString("  |  ").ifBlank { minifiedLine.take(260) }
-    }
-
-    private fun filterHeaders(multimap: Map<String, List<String>>): Map<String, String> {
-        val out = linkedMapOf<String, String>()
-        for ((k, v) in multimap) {
-            if (k.lowercase() in INTERESTING_HEADER_KEYS) {
-                out[k] = v.joinToString(", ")
-            }
-        }
-        return out
-    }
-
-    private fun classifyProtocol(
-        getParmProbe: EndpointProbeResult,
-        getGdprParmProbe: EndpointProbeResult,
-        scriptAnalyses: List<PublicScriptAnalysis>,
-        inlineMarkers: List<String>
-    ): AuthProtocolClassification {
-        val allText = (scriptAnalyses.flatMap { it.relevantLines } + inlineMarkers)
-            .joinToString("\n")
-        val hasCgiGdpr = allText.contains("cgi_gdpr", ignoreCase = true)
-        val hasGetParm = getParmProbe.httpCode == 200 &&
-            (getParmProbe.summaryBody.contains("nn=") || getParmProbe.summaryBody.contains("ee="))
-        val hasGetGdprParm = getGdprParmProbe.httpCode == 200 &&
-            (getGdprParmProbe.summaryBody.contains("nn=") || getGdprParmProbe.summaryBody.contains("ee="))
-
-        return when {
-            hasGetGdprParm && hasCgiGdpr -> AuthProtocolClassification.ENCRYPTED_CGI_GDPR_GET_GDPR_PARM
-            hasGetParm && hasCgiGdpr -> AuthProtocolClassification.ENCRYPTED_CGI_GDPR_GET_PARM
-            allText.contains("cgi/login", ignoreCase = true) -> AuthProtocolClassification.LEGACY_CGI_LOGIN
-            else -> AuthProtocolClassification.UNKNOWN_REQUIRES_ANALYSIS
-        }
-    }
-
     private fun formatPlainTextReport(report: ProtocolInspectionReport): String = buildString {
-        appendLine("=== VR300 V2 MILESTONE 0 PROTOCOL REPORT ===")
+        appendLine("=== VR300 V2 MILESTONE 1 DEEP PROTOCOL REPORT ===")
         appendLine("Timestamp (UTC): ${report.timestampUtc}")
         appendLine("Target URL: ${report.targetBaseUrl}")
-        appendLine("Wi-Fi Interface: ${report.gatewayContext.interfaceName ?: "N/A"}")
-        appendLine("Phone IP: ${report.gatewayContext.localDeviceIp ?: "N/A"}")
-        appendLine("Detected Gateway: ${report.gatewayContext.gatewayIp ?: "N/A"}")
-        appendLine("HTML Title: ${report.htmlTitle ?: "N/A"}")
         appendLine("Classification: ${report.classification.label}")
         appendLine()
         appendLine("--- ENDPOINT PROBES ---")
         for (p in report.endpointProbes) {
             appendLine("${p.method} ${p.path} -> HTTP ${p.httpCode ?: "ERR"} ${p.statusMessage}")
-            if (p.importantHeaders.isNotEmpty()) {
-                appendLine("  Headers: ${p.importantHeaders}")
-            }
-            if (p.summaryBody.isNotBlank()) {
-                appendLine("  Summary: ${p.summaryBody}")
-            }
-            if (p.error != null) {
-                appendLine("  Error: ${p.error}")
-            }
+            if (p.summaryBody.isNotBlank()) appendLine("  ${p.summaryBody}")
+            if (p.error != null) appendLine("  Error: ${p.error}")
         }
         appendLine()
-        appendLine("--- DISCOVERED <script src> PATHS ---")
-        if (report.discoveredScriptPaths.isEmpty()) {
-            appendLine("(None parsed from HTML)")
-        } else {
-            report.discoveredScriptPaths.forEach { appendLine("  $it") }
-        }
-        if (report.inlineAuthMarkers.isNotEmpty()) {
-            appendLine()
-            appendLine("--- INLINE HTML AUTH MARKERS ---")
-            report.inlineAuthMarkers.forEach { appendLine("  $it") }
-        }
-        appendLine()
-        appendLine("--- PUBLIC JS CRYPTO / AUTH LINES ---")
         for (js in report.scriptAnalyses) {
-            appendLine("File: ${js.path} (HTTP ${js.httpCode ?: "ERR"}, ${js.byteSize} bytes)")
-            appendLine("Markers: ${js.detectedMarkers.joinToString(", ").ifBlank { "none" }}")
-            js.relevantLines.forEach { line ->
-                appendLine("  > $line")
-            }
-            if (js.error != null) {
-                appendLine("  Error: ${js.error}")
-            }
+            appendLine("==================================================")
+            appendLine("SECTION: ${js.path} (HTTP ${js.httpCode ?: "ERR"}, ${js.byteSize} bytes)")
+            appendLine("==================================================")
+            js.relevantLines.forEach { appendLine(it) }
+            appendLine()
         }
     }
 }
