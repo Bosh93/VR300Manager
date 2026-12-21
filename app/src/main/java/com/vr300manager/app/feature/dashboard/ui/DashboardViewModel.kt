@@ -7,6 +7,8 @@ import com.vr300manager.app.VR300Application
 import com.vr300manager.app.core.network.WifiGatewayContext
 import com.vr300manager.app.core.router.session.RouterAuthResult
 import com.vr300manager.app.core.router.session.RouterSessionStatus
+import com.vr300manager.app.feature.dashboard.data.DiagnosticFinding
+import com.vr300manager.app.feature.dashboard.data.TroubleshootingEngine
 import com.vr300manager.app.feature.dashboard.model.DashboardSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,7 +23,8 @@ data class DashboardUiState(
     val passwordInput: String = "",
     val sessionStatus: RouterSessionStatus = RouterSessionStatus.Disconnected,
     val isRefreshing: Boolean = false,
-    val snapshot: DashboardSnapshot? = null
+    val snapshot: DashboardSnapshot? = null,
+    val findings: List<DiagnosticFinding> = emptyList()
 )
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
@@ -29,6 +32,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val container = (application as VR300Application).container
     private val sessionRepo = container.sessionRepository
     private val dashboardRepo = container.dashboardRepository
+    private val troubleshooter = TroubleshootingEngine()
 
     private val _uiState: MutableStateFlow<DashboardUiState>
 
@@ -52,25 +56,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun refreshGateway() {
         val gw = sessionRepo.currentGateway()
-        _uiState.update {
-            it.copy(
-                gatewayContext = gw,
-                hostInput = gw.gatewayIp ?: it.hostInput
-            )
-        }
+        _uiState.update { it.copy(gatewayContext = gw, hostInput = gw.gatewayIp ?: it.hostInput) }
     }
 
-    fun updateHost(value: String) {
-        _uiState.update { it.copy(hostInput = value) }
-    }
-
-    fun updateUsername(value: String) {
-        _uiState.update { it.copy(usernameInput = value) }
-    }
-
-    fun updatePassword(value: String) {
-        _uiState.update { it.copy(passwordInput = value) }
-    }
+    fun updateHost(value: String) = _uiState.update { it.copy(hostInput = value) }
+    fun updateUsername(value: String) = _uiState.update { it.copy(usernameInput = value) }
+    fun updatePassword(value: String) = _uiState.update { it.copy(passwordInput = value) }
 
     fun connectAndLoad() {
         val state = _uiState.value
@@ -78,11 +69,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val pwd = state.passwordInput
 
         viewModelScope.launch {
-            val auth = sessionRepo.connect(
-                hostInput = state.hostInput,
-                username = state.usernameInput,
-                password = pwd
-            )
+            val auth = sessionRepo.connect(state.hostInput, state.usernameInput, pwd)
             if (auth is RouterAuthResult.Authenticated) {
                 _uiState.update { it.copy(passwordInput = "") }
                 refreshDashboard()
@@ -94,8 +81,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         if (sessionRepo.sessionStatus.value !is RouterSessionStatus.Connected) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
-            val snap = dashboardRepo.fetchDashboard()
-            _uiState.update { it.copy(isRefreshing = false, snapshot = snap) }
+            val fullSnap = dashboardRepo.fetchDashboardProgressive { coreSnap ->
+                val coreFindings = troubleshooter.analyze(coreSnap)
+                _uiState.update { it.copy(snapshot = coreSnap, findings = coreFindings) }
+            }
+            val findings = troubleshooter.analyze(fullSnap)
+            _uiState.update { it.copy(isRefreshing = false, snapshot = fullSnap, findings = findings) }
         }
     }
 
@@ -103,7 +94,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             sessionRepo.disconnect()
             dashboardRepo.resetCapabilityCache()
-            _uiState.update { it.copy(snapshot = null, isRefreshing = false) }
+            troubleshooter.reset()
+            _uiState.update { it.copy(snapshot = null, findings = emptyList(), isRefreshing = false) }
         }
     }
 }

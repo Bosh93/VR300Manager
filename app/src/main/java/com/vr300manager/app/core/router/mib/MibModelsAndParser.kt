@@ -16,7 +16,8 @@ data class ActCommand(
     val oid: String,
     val stack: String = "0,0,0,0,0,0",
     val pStack: String = "0,0,0,0,0,0",
-    val attributes: List<String> = emptyList()
+    val attributes: List<String> = emptyList(),
+    val setValues: Map<String, String> = emptyMap()
 )
 
 data class MibObjectInstance(
@@ -44,10 +45,13 @@ object MibCodec {
             commands.forEachIndexed { idx, cmd ->
                 if (cmd.actType == ActType.CGI) {
                     append("[cgi]").append(idx).append("\r\n")
-                    cmd.attributes.forEach { line ->
-                        append(line).append("\r\n")
-                    }
+                    cmd.attributes.forEach { append(it).append("\r\n") }
                 } else {
+                    val lines = if (cmd.setValues.isNotEmpty()) {
+                        cmd.setValues.entries.map { "${it.key}=${it.value}" }
+                    } else {
+                        cmd.attributes
+                    }
                     append("[")
                         .append(cmd.oid)
                         .append("#")
@@ -57,11 +61,9 @@ object MibCodec {
                         .append("]")
                         .append(idx)
                         .append(",")
-                        .append(cmd.attributes.size)
+                        .append(lines.size)
                         .append("\r\n")
-                    cmd.attributes.forEach { attr ->
-                        append(attr).append("\r\n")
-                    }
+                    lines.forEach { append(it).append("\r\n") }
                 }
             }
         }
@@ -105,9 +107,7 @@ object MibCodec {
 
             val eqIdx = line.indexOf('=')
             if (eqIdx > 0) {
-                val key = line.substring(0, eqIdx).trim()
-                val value = line.substring(eqIdx + 1).trim()
-                currentProps[key] = value
+                currentProps[line.substring(0, eqIdx).trim()] = line.substring(eqIdx + 1).trim()
             }
         }
         flushCurrent()

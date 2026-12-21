@@ -65,6 +65,7 @@ data class ClientsSummary(
 
 data class DashboardSnapshot(
     val refreshedAtUtc: String,
+    val loadDurationMs: Long,
     val identity: FeatureState<DeviceIdentity>,
     val wan: FeatureState<WanSummary>,
     val dsl: FeatureState<DslSummary>,
